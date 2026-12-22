@@ -115,6 +115,34 @@ _KOREAN_BANK_RE = re.compile(
     re.IGNORECASE,
 ) if KOREAN_BANKS else None
 
+# ตรวจ "ธนาคารที่ต้องเปลี่ยน": ถ้าสลิปเป็นธนาคารในรายการนี้ -> เตือนให้เปลี่ยนธนาคารถอน
+# ใส่คำเด่น ๆ ของชื่อธนาคารก็พอ (ไม่ต้องมีคำว่า Bank) — รองรับหลายสะกดของ 경남 (Gyeongnam/Gyongnam/Kyongnam)
+FLAGGED_BANKS = [
+    b.strip()
+    for b in os.environ.get(
+        "FLAGGED_BANKS",
+        "IBK,Jeonbuk,Gyeongnam,Gyongnam,Kyongnam,Jeju,BNK,IM",
+    ).split(",")
+    if b.strip()
+]
+
+# ข้อความเตือนเมื่อเจอธนาคารที่ต้องเปลี่ยน ({bank} = ชื่อธนาคารที่เจอในสลิป)
+FLAGGED_BANK_ALERT_TEXT = os.environ.get(
+    "FLAGGED_BANK_ALERT_TEXT",
+    "⚠️ <b>ให้เปลี่ยนธนาคารถอน!</b>\n"
+    "สลิปนี้เป็นธนาคาร «{bank}» ซึ่งอยู่ในรายการที่ต้องเปลี่ยน\n"
+    "โปรดเปลี่ยนธนาคารก่อนถอน 🏦",
+)
+
+# regex จับชื่อธนาคารในรายการต้องเปลี่ยน (คำเต็ม) + ดึงช่อง "ธนาคาร : ..." จากสลิป
+_FLAGGED_BANK_RE = re.compile(
+    r"\b(" + "|".join(re.escape(b) for b in FLAGGED_BANKS) + r")\b",
+    re.IGNORECASE,
+) if FLAGGED_BANKS else None
+_BANK_FIELD_RE = re.compile(
+    r"ธนาคาร\s*[:：]?\s*(.+?)\s*(?:เลขบัญชี|เลขที่บัญชี|บัญชี|จำนวนเงิน|จำนวน|ยอด|$)"
+)
+
 # ---------- ระบบ log ----------
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -227,6 +255,20 @@ def currency_mismatch_bank(text: str) -> str | None:
     return m.group(1) if m else None
 
 
+def flagged_bank(text: str) -> str | None:
+    """
+    ถ้าสลิปเป็นธนาคารในรายการ "ต้องเปลี่ยน" -> คืนชื่อธนาคารที่เจอ (จากช่อง 'ธนาคาร :')
+    จับเฉพาะในช่องธนาคารเท่านั้น (กันชนกับชื่อคน/โค้ดสุ่ม เช่นนามสกุล Im)
+    """
+    if _FLAGGED_BANK_RE is None:
+        return None
+    m = _BANK_FIELD_RE.search(text)
+    if not m:
+        return None
+    field = m.group(1).strip()
+    return field[:40] if _FLAGGED_BANK_RE.search(field) else None
+
+
 def make_hash(text: str) -> str:
     """สร้าง hash ของข้อความเพื่อเทียบแบบเร็วและประหยัดพื้นที่"""
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
@@ -315,6 +357,18 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             )
         except Exception as e:
             logger.warning("ส่งเตือนสกุลเงินไม่สำเร็จ: %s", e)
+
+    # เตือน "ให้เปลี่ยนธนาคารถอน" — ถ้าสลิปเป็นธนาคารในรายการต้องเปลี่ยน
+    fbank = flagged_bank(text)
+    if fbank is not None:
+        logger.info("พบธนาคารที่ต้องเปลี่ยน (%r): %r", fbank, text[:80])
+        try:
+            await message.reply_text(
+                FLAGGED_BANK_ALERT_TEXT.format(bank=fbank),
+                parse_mode=ParseMode.HTML,
+            )
+        except Exception as e:
+            logger.warning("ส่งเตือนเปลี่ยนธนาคารไม่สำเร็จ: %s", e)
 
     if len(text) < MIN_LENGTH:
         return
